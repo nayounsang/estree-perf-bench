@@ -1,0 +1,180 @@
+name: ESTree benchmark v2
+
+# One paired comparison per run, dispatched by hand. Code comes from the
+# experiment fork at pinned SHAs. Passing the same SHA as base and change
+# gives an A/A noise measurement.
+on:
+  workflow_dispatch:
+    inputs:
+      label: {description: 'Result label (also the task id of the harness)', required: true}
+      task: {description: 'Harness task id (1-8, all, ref, aa)', required: true}
+      base_sha: {description: 'Base SHA', required: true}
+      change_sha: {description: 'Change SHA', required: true}
+      harness_sha: {description: 'Harness SHA', required: true}
+      scale: {description: 'Target input scale', required: false, default: '1'}
+      cold_args: {description: 'Extra harness args for the cold run', required: false, default: '--runs 10'}
+      warm_args: {description: 'Extra harness args for the warm run (empty skips it)', required: false, default: ''}
+      run_tests: {description: 'Run package tests on the change after measuring', required: false, default: 'false'}
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: ${{ inputs.label }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      SRC_REPO: nayounsang/typescript-eslint
+      VSCODE_SHA: 23b94fbe23629aac2378d692c7e7d6f698ac19fb
+      RESULTS_DIR: results/estree-${{ inputs.label }}
+    steps:
+      - name: Checkout benchmark harness
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.harness_sha }}
+          repository: ${{ env.SRC_REPO }}
+          path: harness
+          persist-credentials: false
+
+      - name: Checkout base
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.base_sha }}
+          repository: ${{ env.SRC_REPO }}
+          path: baseline
+          persist-credentials: false
+
+      - name: Checkout change
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.change_sha }}
+          repository: ${{ env.SRC_REPO }}
+          path: candidate
+          persist-credentials: false
+
+      - name: Checkout pinned VS Code corpus
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: microsoft/vscode
+          ref: ${{ env.VSCODE_SHA }}
+          path: vscode-corpus
+          sparse-checkout: |
+            src/vs/base
+            src/vs/editor
+          sparse-checkout-cone-mode: true
+          persist-credentials: false
+
+      - name: Create result directory
+        env:
+          LABEL: ${{ inputs.label }}
+          TASK: ${{ inputs.task }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          CHANGE_SHA: ${{ inputs.change_sha }}
+          HARNESS_SHA: ${{ inputs.harness_sha }}
+          SCALE: ${{ inputs.scale }}
+          COLD_ARGS: ${{ inputs.cold_args }}
+          WARM_ARGS: ${{ inputs.warm_args }}
+        run: |
+          mkdir -p "harness/$RESULTS_DIR"
+          node -e '
+            const e = process.env;
+            console.log(JSON.stringify({
+              label: e.LABEL, task: e.TASK, baseSha: e.BASE_SHA, changeSha: e.CHANGE_SHA,
+              harnessSha: e.HARNESS_SHA, vscodeSha: e.VSCODE_SHA, scale: e.SCALE,
+              coldArgs: e.COLD_ARGS, warmArgs: e.WARM_ARGS,
+            }));
+          ' > "harness/$RESULTS_DIR/run-context.json"
+
+      - name: Install baseline dependencies
+        uses: ./harness/.github/actions/prepare-install
+        with:
+          node-version: 24
+          working-directory: baseline
+
+      - name: Build baseline
+        working-directory: baseline
+        run: pnpm exec nx build typescript-eslint --skip-nx-cache
+
+      - name: Install change dependencies
+        uses: ./harness/.github/actions/prepare-install
+        with:
+          node-version: 24
+          working-directory: candidate
+
+      - name: Build change
+        working-directory: candidate
+        run: pnpm exec nx build typescript-eslint --skip-nx-cache
+
+      - name: Generate pinned inputs
+        working-directory: harness
+        env:
+          SCALE: ${{ inputs.scale }}
+        run: |
+          mkdir -p "$RESULTS_DIR/fixtures"
+          node tools/scripts/estree-performance/fixtures.mjs "$RESULTS_DIR/fixtures" --scale "$SCALE" \
+            > "$RESULTS_DIR/fixtures.json"
+          node tools/scripts/estree-performance/benchmark.mjs manifest \
+            --corpus-dir ../vscode-corpus \
+            --output "$RESULTS_DIR/vscode-manifest.json" \
+            > "$RESULTS_DIR/vscode-summary.json"
+
+      - name: Run paired benchmarks (cold)
+        working-directory: harness
+        env:
+          TASK: ${{ inputs.task }}
+          COLD_ARGS: ${{ inputs.cold_args }}
+        run: |
+          # COLD_ARGS is split into words on purpose.
+          # shellcheck disable=SC2086
+          node tools/scripts/estree-performance/benchmark.mjs run \
+            --task "$TASK" \
+            --base-root ../baseline \
+            --change-root ../candidate \
+            --corpus-dir ../vscode-corpus \
+            --corpus-manifest "$RESULTS_DIR/vscode-manifest.json" \
+            --fixtures-dir "$RESULTS_DIR/fixtures" \
+            --fixtures-manifest "$RESULTS_DIR/fixtures.json" \
+            --output "$RESULTS_DIR/results.json" \
+            $COLD_ARGS
+
+      - name: Run paired benchmarks (warm)
+        if: ${{ inputs.warm_args != '' }}
+        working-directory: harness
+        env:
+          TASK: ${{ inputs.task }}
+          WARM_ARGS: ${{ inputs.warm_args }}
+        run: |
+          # WARM_ARGS is split into words on purpose.
+          # shellcheck disable=SC2086
+          node tools/scripts/estree-performance/benchmark.mjs run \
+            --task "$TASK" \
+            --base-root ../baseline \
+            --change-root ../candidate \
+            --corpus-dir ../vscode-corpus \
+            --corpus-manifest "$RESULTS_DIR/vscode-manifest.json" \
+            --fixtures-dir "$RESULTS_DIR/fixtures" \
+            --fixtures-manifest "$RESULTS_DIR/fixtures.json" \
+            --output "$RESULTS_DIR/results-warm.json" \
+            --measure warm \
+            $WARM_ARGS
+
+      # Runs after the measurements, so that it cannot disturb them.
+      - name: Run package tests and type check on the change
+        if: ${{ !cancelled() && inputs.run_tests == 'true' }}
+        working-directory: candidate
+        run: |
+          set -o pipefail
+          pnpm exec nx run-many -t test -p typescript-estree ast-spec parser scope-manager --skip-nx-cache \
+            2>&1 | tee "$GITHUB_WORKSPACE/harness/$RESULTS_DIR/package-tests.log"
+          pnpm exec nx typecheck typescript-estree --skip-nx-cache \
+            2>&1 | tee "$GITHUB_WORKSPACE/harness/$RESULTS_DIR/typecheck.log"
+
+      - name: Upload raw benchmark results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: estree-performance-${{ inputs.label }}-${{ github.run_id }}
+          path: harness/${{ env.RESULTS_DIR }}
+          if-no-files-found: warn
+          retention-days: 30
